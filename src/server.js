@@ -21,7 +21,7 @@ const server = http.createServer((req, res) => {
   if (req.url === "/") {
     res.writeHead(200);
     return res.end(JSON.stringify({
-      application: "DevOps Practicum workflow",
+      application: "DevOps Practicum",
       version,
       message: "Deployment successful"
     }));
