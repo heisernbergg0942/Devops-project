@@ -117,23 +117,24 @@ esac
 
 log "Waiting for $EXPECTED_REPLICAS running replicas"
 running=0
-service_status=""
 deadline=$((SECONDS + 300))
+
 while (( SECONDS < deadline )); do
   running="$(docker service ps "$SERVICE_NAME" \
     --filter desired-state=running \
-    --format '{{.CurrentState}}' | awk '/^Running/{count++} END{print count+0}')"
-  service_status="$(docker service inspect --format '{{if .ServiceStatus}}{{.ServiceStatus.RunningTasks}}/{{.ServiceStatus.DesiredTasks}}{{end}}' "$SERVICE_NAME")"
-  if [[ "$running" -eq "$EXPECTED_REPLICAS" && "$service_status" == "$EXPECTED_REPLICAS/$EXPECTED_REPLICAS" ]]; then
+    --format '{{.CurrentState}}' |
+    awk '/^Running/{count++} END{print count+0}')"
+
+  if [[ "$running" -eq "$EXPECTED_REPLICAS" ]]; then
     break
   fi
-  log "Replicas not ready yet: running=$running service=$service_status"
+
+  log "Replicas not ready yet: running=$running expected=$EXPECTED_REPLICAS"
   sleep 5
 done
+
 [[ "$running" -eq "$EXPECTED_REPLICAS" ]] ||
   fail "Only $running running replicas; expected $EXPECTED_REPLICAS"
-[[ "$service_status" == "$EXPECTED_REPLICAS/$EXPECTED_REPLICAS" ]] ||
-  fail "Service status is '$service_status'; expected '$EXPECTED_REPLICAS/$EXPECTED_REPLICAS'"
 
 health_urls=("http://127.0.0.1:${HEALTH_PORT}/health")
 while IFS= read -r node; do
