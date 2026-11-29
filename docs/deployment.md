@@ -33,7 +33,40 @@ service on the Swarm manager.
 - **Deployment role (`devops-project-github-deploy` by default):** trust requires audience `sts.amazonaws.com` and a subject for this repository's `refs/heads/main` or `refs/tags/v*`. The tag trust pattern is broader than SemVer; release-policy validation in the workflow independently requires a matching stable version tag on `main` history. The role may send the AWS-managed `AWS-RunShellScript` document only to the configured manager instance. It can read SSM command results and instance information using read actions scoped to `*` in the template.
 - **EC2 instance role/profile (`devops-project-swarm-node` by default):** includes `AmazonSSMManagedInstanceCore`, permission to read only the configured GHCR token parameter, and `kms:Decrypt` constrained to requests via the regional SSM service. The profile must be attached to the manager and any worker that needs managed-instance access. The manager needs the AWS CLI to fetch the token; the worker needs Docker and SSM Agent.
 
+When the same profile is attached to both nodes, its parameter-read permission is present on both instances. The checked-in remote helper fetches the token on the manager and uses Docker's `--with-registry-auth` option when updating the service so workers can pull the image; it does not fetch the token on each worker.
+
 The template's defaults include the repository `heisernbergg0942/Devops-project`, parameter `/devops-project/ghcr/read-token`, and role/profile names above. Review and override the parameters for the actual AWS account. No AWS account ID, region, instance ID, or role ARN is embedded as a verified deployed value in this guide.
+
+### EC2 and Swarm node inventory
+
+The deployment design has two node roles. The repository identifies role, access, and software requirements, but does not contain the AWS inventory values:
+
+| EC2 node | Configuration known from source | Account-specific values not recorded |
+| --- | --- | --- |
+| Swarm manager | Required `ManagerInstanceId`; GitHub secret `SWARM_MANAGER_INSTANCE_ID`; receives SSM Run Command; pulls GHCR image; runs `docker service update`; requires Docker, SSM Agent, AWS CLI v2, `curl`, and the instance profile. | Actual instance ID, AMI/OS version, instance type, private/public addresses, subnet/AZ, attached security groups, and current SSM status. |
+| Swarm worker | `WorkerInstanceId` is optional in the template and produces an instance-profile association command when supplied; intended to join the same Swarm and may run replicas. Requires Docker, SSM Agent, and the instance profile. | Actual instance ID, AMI/OS version, instance type, addresses, subnet/AZ, attached security groups, node availability, and task placement. |
+
+The CloudFormation output and setup guide support attaching the profile to both nodes. The optional worker parameter means the template also permits a manager-only deployment. The successful workflow run documented in [verification evidence](verification.md) confirms a service deployment, but does not expose or prove the inventory details above. Verify actual resources using the AWS account and `docker node ls`; do not infer IDs, regions, sizes, or placement from examples.
+
+With authorized AWS CLI access, collect the real EC2 inventory without copying credentials into Git:
+
+```bash
+aws ec2 describe-instances \
+  --region "$AWS_REGION" \
+  --instance-ids "$MANAGER_INSTANCE_ID" "$WORKER_INSTANCE_ID" \
+  --query 'Reservations[].Instances[].[InstanceId,State.Name,ImageId,InstanceType,PrivateIpAddress,SubnetId,VpcId,Placement.AvailabilityZone,IamInstanceProfile.Arn]' \
+  --output table
+
+aws ssm describe-instance-information \
+  --region "$AWS_REGION" \
+  --filters "Key=InstanceIds,Values=$MANAGER_INSTANCE_ID,$WORKER_INSTANCE_ID" \
+  --query 'InstanceInformationList[].[InstanceId,PingStatus,PlatformName,AgentVersion]' \
+  --output table
+```
+
+Then use SSM Session Manager on the manager and run `docker node ls` to confirm the Swarm membership and node roles. These commands retrieve the current environment state; no output from them is embedded as project fact in this repository.
+
+The default workflow region is `us-east-1`, but `AWS_REGION` can override it. This is a workflow default, not confirmation of the real EC2 region.
 
 ## Deployment flow
 
@@ -77,11 +110,18 @@ Secrets for this workflow. The two repository secrets hold only the role ARN and
 manager instance ID. The AWS role is assumed through OIDC, and the GHCR token
 stays in SSM.
 
+The publisher uses the repository's built-in `GITHUB_TOKEN` to write to the
+existing GHCR package. In GitHub package settings, confirm that this repository
+has Actions write access to `ghcr.io/heisernbergg0942/devops-project`. The
+manager's separate read-only GHCR token needs package read permission when the
+package is private.
+
 For a manual approval gate, create a `production` environment in the repository
-and add `environment: production` to the `deploy` job. The current OIDC trust
-policy is scoped to the repository's `main` and `v*` tag refs, so the
-environment does not have to change the trust policy unless you also want to
-restrict it to the environment subject.
+and configure the `deploy` job to use it. Adding a GitHub Environment changes the
+OIDC subject claim to an environment subject; update the IAM trust condition to
+match that subject before enabling the environment. Review the effective OIDC
+claims and trust policy together rather than assuming the existing branch/tag
+subjects will continue to match.
 
 ## One-time AWS setup
 
@@ -99,17 +139,22 @@ The template creates:
   access to the GHCR token parameter.
 - Outputs with the commands needed to attach the instance profile.
 
+Set `AWS_REGION`, `MANAGER_INSTANCE_ID`, and `WORKER_INSTANCE_ID` from the
+target account before running the command; these values are not stored in the
+repository. This example registers both nodes. For a manager-only setup, omit
+the `WorkerInstanceId` parameter override.
+
 ```bash
 aws sts get-caller-identity
 
 aws cloudformation deploy \
-  --region us-east-1 \
+  --region "$AWS_REGION" \
   --template-file infra/cloudformation/deployment-access.yml \
   --stack-name devops-project-deployment-access \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
-    ManagerInstanceId=i-0123456789abcdef0 \
-    WorkerInstanceId=i-0fedcba9876543210
+    ManagerInstanceId="$MANAGER_INSTANCE_ID" \
+    WorkerInstanceId="$WORKER_INSTANCE_ID"
 ```
 
 If the account already has the GitHub OIDC provider, set
@@ -129,12 +174,12 @@ Set the `DeployRoleArn` output as the `AWS_DEPLOY_ROLE_ARN` GitHub secret.
 ### 2. Attach the instance profile to both nodes
 
 Use the `ManagerInstanceProfileCommand` and `WorkerInstanceProfileCommand`
-outputs. For example:
+outputs. The corresponding command shape is:
 
 ```bash
 aws ec2 associate-iam-instance-profile \
-  --region us-east-1 \
-  --instance-id i-0123456789abcdef0 \
+  --region "$AWS_REGION" \
+  --instance-id "$MANAGER_INSTANCE_ID" \
   --iam-instance-profile Name=devops-project-swarm-node
 ```
 
@@ -143,15 +188,18 @@ of adding a second one:
 
 ```bash
 aws ec2 describe-iam-instance-profile-associations \
-  --filters Name=instance-id,Values=i-0123456789abcdef0
+  --region "$AWS_REGION" \
+  --filters "Name=instance-id,Values=$MANAGER_INSTANCE_ID"
 
 aws ec2 replace-iam-instance-profile-association \
-  --association-id iip-assoc-0123456789abcdef0 \
+  --region "$AWS_REGION" \
+  --association-id "$PROFILE_ASSOCIATION_ID" \
   --iam-instance-profile Name=devops-project-swarm-node
 ```
 
-The instance profile change can take a few minutes to appear. Restart the SSM
-agent if the node does not become managed after that.
+Repeat the association check for the worker using `WORKER_INSTANCE_ID`. The
+instance profile change can take a few minutes to appear. Restart the SSM agent
+if a node does not become managed after that.
 
 ### 3. Verify SSM and install the required tools
 
@@ -218,7 +266,7 @@ endpoints, or VPC endpoints for those services. It does not require inbound
 ports. Use SSM Session Manager for administrative shell access:
 
 ```bash
-aws ssm start-session --target i-0123456789abcdef0
+aws ssm start-session --region "$AWS_REGION" --target "$MANAGER_INSTANCE_ID"
 ```
 
 ## What the deployment job does
@@ -271,11 +319,13 @@ docker service ps devops-app
 
 ## Verification status and manual checks
 
-Repository source verifies that the workflow and deployment helpers are present and describes what they attempt. It does not establish that AWS resources were created, GitHub settings were configured, a hosted run passed, or an application is currently serving traffic. The static homepage text “Successful” is not a health or deployment signal.
+The public GitHub Actions record contains a successful run for `main` commit `682850393c44710af8f7d96c39153bba7272fb0c`: [run 46265119687](https://github.com/heisernbergg0942/Devops-project/actions/runs/46265119687), updated 2026-11-29 13:02:29 UTC. Its `build-and-test`, `publish`, and `Deploy to Docker Swarm` jobs all concluded `success`. Since the deployment helper exits successfully only after the Swarm update, replica checks, and `/health` check pass, this is evidence of an automated deployment completing successfully for that run.
+
+This result is time-bounded. It does not establish current service availability, disclose private AWS inventory, or replace a new verification after subsequent changes. The dashboard's “Successful” label is static page content and is not independent deployment evidence.
 
 Before reporting a live deployment as successful, record and verify all of the following:
 
-1. **Workflow evidence:** a successful GitHub Actions run for current `main` or an eligible release tag; confirm the `build-and-test`, `publish`, and `deploy` jobs succeeded.
+1. **Workflow evidence:** confirm the `build-and-test`, `publish`, and `Deploy to Docker Swarm` jobs succeeded in the GitHub Actions run.
 2. **Image identity:** the digest output from the publisher and the exact digest shown in `docker service inspect` on the manager match.
 3. **AWS identity and SSM:** the `AWS_DEPLOY_ROLE_ARN` role can be assumed via OIDC for the expected repository/ref; the manager is `Online` in SSM; the Run Command invocation reports `Success`.
 4. **Swarm state:** the intended service exists before deployment, has the expected replica count (default `2`), and its tasks are running on the existing nodes. The deploy helper updates only the image; it does not set replicas or publish ports.
@@ -288,6 +338,6 @@ Before reporting a live deployment as successful, record and verify all of the f
 - VPC, subnets, security groups, outbound SSM connectivity, SSM agent and installed manager tools.
 - Swarm node membership, service creation/configuration, published port, expected replicas, image-pull behavior, and any load balancer/DNS/TLS layer.
 - GitHub repository secret/variable values, GHCR package Actions access, rulesets, and whether a production approval gate is desired.
-- A real deployment run URL, SSM command ID/result, deployed image digest, and observed health result.
+- The SSM command ID/result and image digest for an individual run, plus current external health/access results if those are needed in an environment handover.
 
-Do not put actual tokens, secret values, AWS credentials, or private infrastructure identifiers in documentation or Git. Replace example instance IDs in commands only in a secure terminal. The example values in this guide are placeholders, not project account details.
+Do not put actual tokens, secret values, AWS credentials, or private infrastructure identifiers in documentation or Git. The environment-specific values listed above must be read from the authorized AWS and GitHub configuration, not inferred from the source.

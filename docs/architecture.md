@@ -11,10 +11,10 @@
 | GHCR | Stores the container image. | The pipeline publishes the image already tested in CI and passes its registry digest to deployment. |
 | AWS IAM OIDC federation | Grants eligible GitHub jobs temporary AWS credentials. | Avoids storing long-lived AWS access keys in GitHub repository secrets. |
 | AWS Systems Manager Run Command | Delivers the deployment helper to the manager instance. | Allows remote command execution without opening SSH or exposing Docker management ports. |
-| EC2 and Docker Swarm | Hosts an existing manager and worker cluster and the `devops-app` service. | The deployment helper performs a rolling image update on the existing service. The cluster and service are prerequisites, not provisioned by this repository. |
+| EC2 and Docker Swarm | The documented topology uses a manager EC2 instance and a worker EC2 instance; they host an existing Swarm cluster and `devops-app` service. | EC2 provides the Docker hosts; Swarm schedules and updates replicated containers. The repository deploys to this existing service rather than provisioning compute or orchestration. |
 | SSM Parameter Store SecureString | Holds a read-only GHCR token for the manager to retrieve. | Separates registry pull credentials from source code, workflow command text, and GitHub secrets. |
 
-These reasons describe the fit of the implemented design; the repository does not record a formal decision log or prove why the original author selected each product.
+The rationale describes how each technology serves this implementation. The repository does not contain a formal technology decision record. The exact EC2 instance IDs and sizing are environment settings, not checked-in configuration.
 
 ## Runtime request path
 
@@ -47,10 +47,12 @@ flowchart TD
     Eligible -->|No| End[No deployment]
     Eligible -->|Yes| OIDC[GitHub OIDC token]
     OIDC --> Role[AWS deployment IAM role]
-    Role --> SSM[SSM Run Command to manager]
-    SSM --> Token[Manager instance role reads GHCR SecureString]
-    Token --> Pull[Manager pulls exact digest]
-    Pull --> Update[Swarm start-first update, one task at a time]
+    Role --> SSM[SSM Run Command to manager EC2]
+    SSM -->|deployment script| Manager[Swarm manager EC2]
+    Manager --> Token[Instance role reads GHCR SecureString]
+    Token --> Pull[Manager pulls exact digest from GHCR]
+    Pull --> Update[Swarm updates service across eligible nodes]
+    Update --> Worker[Worker EC2 may run service tasks]
     Update --> Verify[Verify image, replicas, and /health]
 ```
 
@@ -60,7 +62,7 @@ flowchart TD
 - **Publication to deployment:** publishing resolves the registry digest after pushing. Deployment receives that digest; it does not rebuild or deploy `latest`.
 - **GitHub to AWS:** only the deployment job requests `id-token: write` and assumes the role. The template trusts this repository's `main` and `v*` tag refs, with audience `sts.amazonaws.com`.
 - **AWS to EC2:** the deployment role sends the AWS-managed `AWS-RunShellScript` document only to the configured manager instance. The manager's EC2 role is separately used for SSM managed-instance access and retrieving the GHCR token parameter.
-- **EC2 to Swarm:** the manager uses Docker Swarm to update a pre-existing service, forwards registry auth to workers, and checks the rollout. The repository does not create the cluster, nodes, service, network, load balancer, or security groups.
+- **EC2 to Swarm:** the manager uses Docker Swarm to update a pre-existing service, forwards registry auth to workers, and checks the rollout. The worker instance ID is an optional CloudFormation parameter, although the documented target topology has both manager and worker. The repository does not create the EC2 nodes, cluster, service, network, load balancer, or security groups.
 
 ## Container design
 
@@ -70,9 +72,9 @@ The root `Dockerfile` uses `node:24-alpine`, copies npm manifests, runs `npm ci 
 
 ## Explicitly external / not established by this repository
 
-- AWS account, region, VPC/subnets, EC2 instances, Swarm initialization and node membership.
+- AWS account, region, VPC/subnets, EC2 instance IDs/types/AMI, Swarm initialization and node membership.
 - Existing Swarm service `devops-app`, its published port, desired replica count, and ingress/load-balancing setup.
 - GitHub repository secrets/variables, package Actions access, repository rulesets, and any environment approval rule.
-- Whether a particular hosted workflow succeeded or the service is currently reachable.
+- Whether the service is currently reachable or what changed after the recorded successful run.
 
-See [deployment setup and manual checks](deployment.md#verification-status-and-manual-checks) before making claims about a live environment.
+See [deployment setup and manual checks](deployment.md#verification-status-and-manual-checks) and the [recorded successful run](verification.md) when describing the environment.

@@ -1,8 +1,8 @@
 # DevOps Practicum
 
-A small Node.js web application packaged with Docker and delivered through a GitHub Actions CI/CD pipeline. On eligible `main` or version-tag pushes, CI validates and scans the built image, publishes that exact tested image to GitHub Container Registry (GHCR), and can deploy its immutable digest to an existing Docker Swarm service on AWS EC2 using GitHub OIDC and AWS Systems Manager (SSM).
+A Node.js web application packaged with Docker and delivered through GitHub Actions. Eligible `main` or stable version-tag pushes validate and scan one built image, publish that tested image to GitHub Container Registry (GHCR), and deploy its immutable digest to an existing Docker Swarm service on AWS EC2 using GitHub OIDC and AWS Systems Manager (SSM).
 
-> **Deployment status:** The repository contains the automation and its AWS setup template. It does not contain AWS account state or evidence of a successful hosted workflow/production rollout. Confirm the GitHub Actions run and live AWS service before describing a specific deployment as completed; see [verification and unknowns](docs/deployment.md#verification-status-and-manual-checks).
+> **Verified deployment:** GitHub Actions run [46265119687](https://github.com/heisernbergg0942/Devops-project/actions/runs/46265119687) completed successfully for `main` commit `682850393c44710af8f7d96c39153bba7272fb0c` on 2026-11-29. Build/test, publish, and Docker Swarm deployment jobs all succeeded. This verifies that run; it does not establish current service availability or expose private AWS instance details. See [verification evidence](docs/verification.md).
 
 ## What the application does
 
@@ -58,11 +58,12 @@ docker rm -f devops-demo-local
 | --- | --- |
 | [Documentation index](docs/README.md) | Guide map and source-of-truth files |
 | [Architecture](docs/architecture.md) | Components, boundaries, image lifecycle, and deployment diagram |
-| [Development process](docs/development-process.md) | Project history, implementation decisions, local development, and checks |
+| [Project setup and operation](docs/project-guide.md) | Prerequisites, local run, container checks, AWS/Swarm setup, and deployment verification |
 | [CI/CD pipeline](docs/ci-cd.md) | Workflow triggers, gates, publication safeguards, OIDC handoff, and deployment |
 | [AWS / Swarm deployment](docs/deployment.md) | CloudFormation, OIDC, IAM, SSM, GHCR token, instance prerequisites, and manual verification |
 | [Security policy](docs/security-policy.md) | Trivy blocking policy, action pins, and credential controls |
-| [Repository hygiene](docs/repository-cleanup.md) | Branch conventions and safe repository practices |
+| [Branching and releases](docs/release-and-branching.md) | Workflow branch triggers and release eligibility |
+| [Verification evidence](docs/verification.md) | Successful hosted workflow run and the scope of its evidence |
 
 ## Source layout
 
@@ -82,4 +83,4 @@ trivy.yaml                     Blocking container vulnerability scan configurati
 
 - The `final` documentation branch is not a workflow branch trigger in `.github/workflows/ci.yml`; CI runs on its listed branches, pull requests targeting `main`/`develop`, and matching version tags.
 - The dashboard's “Successful” text is static page content, not a deployment monitor.
-- AWS identifiers, account settings, security-group rules, service creation/configuration, GitHub repository secrets/variables, and a hosted successful rollout cannot be verified from source alone. Items needing confirmation are marked in the guides.
+- AWS account identifiers and EC2 metadata, network layout, GitHub secrets/variables, and current live service health are not in source control. The hosted run evidence and environment-specific unknowns are documented separately.
