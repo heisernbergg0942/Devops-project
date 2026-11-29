@@ -20,16 +20,16 @@ after(async () => {
   });
 });
 
-test("GET / returns the application information", async () => {
+test("GET / returns the DevOps dashboard", async () => {
   const response = await fetch(`${baseUrl}/`);
+  const html = await response.text();
 
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get("content-type"), "application/json");
-  assert.deepEqual(await response.json(), {
-    application: "DevOps Practicum 2026",
-    version,
-    message: "Deployment successful"
-  });
+  assert.match(response.headers.get("content-type"), /text\/html/);
+  assert.match(html, /DevOps Practicum 2026/);
+  assert.match(html, new RegExp(`Version</span><strong>${version}</strong>`));
+  assert.match(html, /Application is running/);
+  assert.match(html, /Docker Swarm/);
 });
 
 test("GET /health returns a healthy status", async () => {
