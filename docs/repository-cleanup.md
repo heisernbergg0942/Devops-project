@@ -107,7 +107,9 @@ git log origin/develop..origin/bash-function-dev --oneline
 - Keep this repository's Write access under the existing GHCR package's Manage
   Actions access. Package visibility need not be public.
 - Decide whether an automated updater should maintain reviewed action/tool pins.
-- Keep AWS, Terraform, Swarm, and deployment credentials outside this change.
+- Keep AWS account IDs, ARNs, instance IDs, GHCR tokens, and SSH keys out of Git.
+  The deployment workflow and one-time AWS setup are documented in
+  [deployment](deployment.md); no credential is stored in the repository.
 
 No push, merge, commit, branch deletion, history rewrite, or infrastructure
 configuration was performed. Validation results and any local scan limitations
@@ -115,7 +117,7 @@ are reported separately; GitHub-hosted execution still needs a reviewed PR run.
 
 ## Local validation results
 
-- Reproducible `npm ci`, ESLint with zero allowed warnings, and all 15 native
+- Reproducible `npm ci`, ESLint with zero allowed warnings, and all 14 native
   tests passed, including smoke-check rejection and release/latest policy cases.
 - `actionlint` (including ShellCheck), `hadolint`, Docker build checks, and
   `git diff --check` passed.

@@ -44,7 +44,8 @@ implementation rather than assuming a document alone changes the gate.
 ## Action and tool pin maintenance
 
 All `uses:` references in `.github/workflows/ci.yml` are full 40-character commit
-SHAs. On 2026-11-24 these were resolved directly from the upstream GitHub tag refs:
+SHAs. The original pins were resolved directly from the upstream GitHub tag refs
+on 2026-11-24; `aws-actions/configure-aws-credentials` was added on 2026-11-29:
 
 | Action | Verified upstream ref |
 | --- | --- |
@@ -54,6 +55,7 @@ SHAs. On 2026-11-24 these were resolved directly from the upstream GitHub tag re
 | `actions/download-artifact` | `v4` |
 | `docker/login-action` | `v3` |
 | `aquasecurity/setup-trivy` | `v0.3.1` |
+| `aws-actions/configure-aws-credentials` | `v4.3.1` |
 
 The pinned Trivy installer also uses SHA-pinned nested actions and checks release
 checksums. Pinning limits unexpected tag movement but is not an independent audit
@@ -62,7 +64,29 @@ changes when updating pins; do not substitute a guessed SHA. Trivy's version tag
 was verified against its upstream release API. npm development tools are exact
 versions with lockfile integrity hashes; install with `npm ci`.
 
+## Deployment credential policy
+
+- GitHub Actions assumes an AWS role through GitHub OIDC. No long-lived AWS access
+  key is stored in repository secrets.
+- The deployment role is restricted to `ssm:SendCommand` for
+  `AWS-RunShellScript` on the manager instance. It cannot target other instances
+  or open inbound network access.
+- The manager is reached with SSM Run Command, not SSH. Do not add an inbound
+  `22/tcp` rule from `0.0.0.0/0`, and do not publish Swarm control-plane or overlay
+  ports (`2377/tcp`, `7946/tcp`, `7946/udp`, `4789/udp`) to the internet.
+- The GHCR read token is stored in an SSM SecureString and read by the manager's
+  instance role. It is never placed in workflow YAML, Git, command text, or logs.
+  Use a read-only token and rotate it with `aws ssm put-parameter --overwrite`.
+- Deployment uses the published image digest, not `latest`. The publish job
+  resolves the digest only after all pushes succeed.
+- The deployment job is serialized and only runs after successful publication for
+  a release tag or the current `main`. Stale `main` runs do not deploy.
+- The [deployment guide](deployment.md) records the one-time IAM, SSM, GHCR token,
+  SSM agent, AWS CLI, and security-group prerequisites. The workflow does not
+  assume those resources already exist.
+
 The Node.js `24-alpine` base remains intentionally tag-based and is refreshed by
 `docker build --pull`. This gets patch fixes but means builds across runs are not
 bit-for-bit reproducible. Publishing transfers and verifies the exact validated
-image within a run. Use GHCR image digests for immutable deployment references.
+image within a run. The deployment job resolves the published GHCR digest and
+deploys that immutable reference instead of `latest`.

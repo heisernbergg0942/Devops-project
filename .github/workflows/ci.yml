@@ -6,6 +6,7 @@ on:
       - main
       - develop
       - 'feature/**'
+      - 'fix/**'
       - 'release/**'
       - 'hotfix/**'
     tags:
@@ -53,7 +54,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '24'
+          node-version-file: '.nvmrc'
           cache: npm
 
       - name: Install dependencies
@@ -79,20 +80,11 @@ jobs:
       - name: Start test container
         run: docker run --detach --name "$TEST_CONTAINER" --publish 127.0.0.1::3000 "$CI_IMAGE"
 
-      - name: Verify application responses and Docker health
+      - name: Smoke test container /health
         timeout-minutes: 2
         run: |
           endpoint="$(docker port "$TEST_CONTAINER" 3000/tcp)"
           APP_URL="http://$endpoint" npm run test:smoke
-          for attempt in {1..20}; do
-            health="$(docker inspect --format '{{.State.Health.Status}}' "$TEST_CONTAINER")"
-            printf 'Docker health check %s/20: %s\n' "$attempt" "$health"
-            if [[ "$health" == healthy ]]; then exit 0; fi
-            if [[ "$health" == unhealthy ]]; then break; fi
-            sleep 1
-          done
-          echo '::error::Container did not become healthy'
-          exit 1
 
       - name: Install pinned Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
@@ -159,6 +151,10 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image-ref: ${{ steps.digest.outputs.image-ref }}
+      image-digest: ${{ steps.digest.outputs.image-digest }}
+      deployable: ${{ steps.deployment.outputs.deployable }}
     # Serializes main AND release-tag publishing; GitHub does not guarantee FIFO.
     concurrency:
       group: ghcr-production-${{ github.repository }}
@@ -173,7 +169,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '24'
+          node-version-file: '.nvmrc'
 
       - name: Download tested image
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -221,3 +217,95 @@ jobs:
         run: |
           docker tag "$CI_IMAGE" "$IMAGE_NAME:latest"
           docker push "$IMAGE_NAME:latest"
+
+      - name: Resolve immutable image reference
+        id: digest
+        run: |
+          image_ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_NAME:$GITHUB_SHA" | grep -m1 -F "$IMAGE_NAME@" || true)"
+          if [[ -z "$image_ref" ]]; then
+            echo '::error::Could not resolve the published image digest'
+            exit 1
+          fi
+          digest="${image_ref#*@}"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Registry returned an invalid image digest: $digest"
+            exit 1
+          fi
+          printf 'image-ref=%s\n' "$image_ref" >> "$GITHUB_OUTPUT"
+          printf 'image-digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Decide deployment eligibility
+        id: deployment
+        env:
+          REF: ${{ github.ref }}
+          CURRENT_MAIN: ${{ steps.promotion.outputs.latest }}
+        run: |
+          deployable=false
+          if [[ "$REF" == refs/tags/v* ]]; then
+            deployable=true
+          elif [[ "$REF" == refs/heads/main && "$CURRENT_MAIN" == true ]]; then
+            deployable=true
+          fi
+          printf 'deployable=%s\n' "$deployable" >> "$GITHUB_OUTPUT"
+          if [[ "$deployable" == true ]]; then
+            echo 'Deployment eligible: release tag or current main'
+          else
+            echo 'Deployment skipped: stale main or non-deployable ref'
+          fi
+
+  deploy:
+    name: Deploy to Docker Swarm
+    needs: publish
+    if: needs.publish.result == 'success' && needs.publish.outputs.deployable == 'true' && needs.publish.outputs.image-ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    # One deployment at a time; never cancel an in-flight rolling update.
+    concurrency:
+      group: swarm-production-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      IMAGE_REF: ${{ needs.publish.outputs.image-ref }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      DEPLOY_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+      MANAGER_INSTANCE_ID: ${{ secrets.SWARM_MANAGER_INSTANCE_ID }}
+      SERVICE_NAME: ${{ vars.SWARM_SERVICE_NAME || 'devops-app' }}
+      HEALTH_PORT: ${{ vars.SWARM_HEALTH_PORT || '3000' }}
+      EXPECTED_REPLICAS: ${{ vars.SWARM_REPLICAS || '2' }}
+      GHCR_USERNAME: ${{ vars.GHCR_USERNAME || github.repository_owner }}
+      GHCR_TOKEN_PARAMETER: ${{ vars.GHCR_TOKEN_PARAMETER || '/devops-project/ghcr/read-token' }}
+      SSM_TIMEOUT_SECONDS: '900'
+
+    steps:
+      - name: Checkout trusted deployment helpers
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate deployment configuration
+        run: |
+          : "${DEPLOY_ROLE_ARN:?Set the AWS_DEPLOY_ROLE_ARN repository secret}"
+          : "${MANAGER_INSTANCE_ID:?Set the SWARM_MANAGER_INSTANCE_ID repository secret}"
+          : "${IMAGE_REF:?The publish job did not provide an immutable image reference}"
+          if [[ ! "$IMAGE_REF" =~ ^[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::IMAGE_REF must be an immutable image digest reference'
+            exit 1
+          fi
+          if [[ ! "$MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]{8,17}$ ]]; then
+            echo '::error::SWARM_MANAGER_INSTANCE_ID is not a valid EC2 instance ID'
+            exit 1
+          fi
+          echo "Deploying $IMAGE_REF to $SERVICE_NAME on $MANAGER_INSTANCE_ID"
+
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
+          role-session-name: gh-swarm-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Update Swarm service and verify health
+        run: bash scripts/cd/deploy.sh

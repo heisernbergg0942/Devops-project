@@ -1,0 +1,187 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  One-time AWS access for GitHub Actions to deploy the DevOps Practicum service
+  to an existing Docker Swarm manager through AWS Systems Manager. This template
+  does not open SSH or Docker Swarm ports.
+
+Parameters:
+  GitHubRepository:
+    Type: String
+    Default: heisernbergg0942/Devops-project
+    Description: GitHub owner/repository allowed to assume the deployment role.
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+
+  ManagerInstanceId:
+    Type: String
+    Description: EC2 instance ID of the existing Docker Swarm manager.
+    AllowedPattern: '^i-[0-9a-f]{8,17}$'
+
+  WorkerInstanceId:
+    Type: String
+    Default: ''
+    Description: Optional EC2 instance ID of the existing Docker Swarm worker.
+    AllowedPattern: '^$|^i-[0-9a-f]{8,17}$'
+
+  CreateOIDCProvider:
+    Type: String
+    Default: 'true'
+    Description: Set false when the GitHub OIDC provider already exists in this account.
+    AllowedValues:
+      - 'true'
+      - 'false'
+
+  ExistingOIDCProviderArn:
+    Type: String
+    Default: ''
+    Description: Existing token.actions.githubusercontent.com provider ARN when CreateOIDCProvider is false.
+
+  DeployRoleName:
+    Type: String
+    Default: devops-project-github-deploy
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,64}$'
+
+  InstanceRoleName:
+    Type: String
+    Default: devops-project-swarm-node
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,64}$'
+
+  InstanceProfileName:
+    Type: String
+    Default: devops-project-swarm-node
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,64}$'
+
+  GHCRTokenParameterName:
+    Type: String
+    Default: /devops-project/ghcr/read-token
+    Description: SSM SecureString parameter containing a read-only GHCR token.
+    AllowedPattern: '^/[A-Za-z0-9_.-/]+$'
+
+Conditions:
+  ShouldCreateOIDCProvider: !Equals [!Ref CreateOIDCProvider, 'true']
+  HasWorkerInstance: !Not [!Equals [!Ref WorkerInstanceId, '']]
+
+Resources:
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: ShouldCreateOIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref DeployRoleName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: GitHubActionsOIDC
+            Effect: Allow
+            Principal:
+              Federated: !If
+                - ShouldCreateOIDCProvider
+                - !GetAtt GitHubOIDCProvider.Arn
+                - !Ref ExistingOIDCProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub 'repo:${GitHubRepository}:ref:refs/heads/main'
+                  - !Sub 'repo:${GitHubRepository}:ref:refs/tags/v*'
+      Policies:
+        - PolicyName: DeployToSwarmManager
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UseManagedRunShellScriptDocument
+                Effect: Allow
+                Action:
+                  - ssm:SendCommand
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript'
+              - Sid: SendCommandsOnlyToManager
+                Effect: Allow
+                Action:
+                  - ssm:SendCommand
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${ManagerInstanceId}'
+              - Sid: ReadCommandResults
+                Effect: Allow
+                Action:
+                  - ssm:GetCommandInvocation
+                  - ssm:DescribeInstanceInformation
+                Resource: '*'
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref InstanceRoleName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EC2AssumeRole
+            Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: ReadGHCRToken
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadTokenParameter
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GHCRTokenParameterName}'
+              - Sid: DecryptTokenWithSSM
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Ref InstanceProfileName
+      Roles:
+        - !Ref InstanceRole
+
+Outputs:
+  DeployRoleArn:
+    Description: Set this as the AWS_DEPLOY_ROLE_ARN GitHub repository secret.
+    Value: !GetAtt DeployRole.Arn
+
+  InstanceProfileName:
+    Description: Attach this instance profile to both Swarm nodes.
+    Value: !Ref InstanceProfile
+
+  GHCRTokenParameterName:
+    Description: Create this SecureString with a read-only GHCR token before deploying.
+    Value: !Ref GHCRTokenParameterName
+
+  ManagerInstanceProfileCommand:
+    Description: Associate the instance profile with the manager (replace the profile if one already exists).
+    Value: !Sub 'aws ec2 associate-iam-instance-profile --region ${AWS::Region} --instance-id ${ManagerInstanceId} --iam-instance-profile Name=${InstanceProfile}'
+
+  WorkerInstanceProfileCommand:
+    Condition: HasWorkerInstance
+    Description: Associate the instance profile with the worker (replace the profile if one already exists).
+    Value: !Sub 'aws ec2 associate-iam-instance-profile --region ${AWS::Region} --instance-id ${WorkerInstanceId} --iam-instance-profile Name=${InstanceProfile}'
+
+  CreatedOIDCProviderArn:
+    Condition: ShouldCreateOIDCProvider
+    Description: Reuse this ARN with CreateOIDCProvider=false in later stacks.
+    Value: !GetAtt GitHubOIDCProvider.Arn
