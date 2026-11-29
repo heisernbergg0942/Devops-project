@@ -24,7 +24,7 @@ async function smokeTest(baseUrl, attempts = 15) {
   }
 
   await verifyResponse(baseUrl, "/", 200, {
-    application: "DevOps Practicum",
+    application: "DevOps Practicum 2026",
     version,
     message: "Deployment successful"
   });
