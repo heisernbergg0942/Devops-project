@@ -26,7 +26,7 @@ test("GET / returns the application information", async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "application/json");
   assert.deepEqual(await response.json(), {
-    application: "DevOps Practicum",
+    application: "DevOps Practicum 2026",
     version,
     message: "Deployment successful"
   });
@@ -48,7 +48,7 @@ test("unknown routes return a JSON 404", async () => {
   assert.deepEqual(await response.json(), { error: "Not found" });
 });
 
-test("the reusable container smoke check validates all routes", async () => {
+test("the reusable container smoke check validates /health", async () => {
   await smokeTest(baseUrl, 1);
 });
 
