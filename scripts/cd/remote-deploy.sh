@@ -109,11 +109,29 @@ desired_replicas="$(docker service inspect --format '{{if .Spec.Mode.Replicated}
 [[ "$desired_replicas" == "$EXPECTED_REPLICAS" ]] ||
   fail "Service has '$desired_replicas' desired replicas, expected '$EXPECTED_REPLICAS'"
 
-update_state="$(docker service inspect --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}' "$SERVICE_NAME")"
-case "$update_state" in
-  ""|completed) ;;
-  *) fail "Swarm update state is '$update_state', expected 'completed'" ;;
-esac
+log "Waiting for Swarm update to complete"
+update_state=""
+deadline=$((SECONDS + 300))
+
+while (( SECONDS < deadline )); do
+  update_state="$(docker service inspect --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}' "$SERVICE_NAME")"
+
+  case "$update_state" in
+    completed|"")
+      break
+      ;;
+    updating)
+      log "Swarm update is still in progress; waiting..."
+      sleep 5
+      ;;
+    *)
+      fail "Swarm update entered unexpected state '$update_state'"
+      ;;
+  esac
+done
+
+[[ "$update_state" == "completed" || -z "$update_state" ]] ||
+  fail "Timed out waiting for Swarm update; current state is '$update_state'"
 
 log "Waiting for $EXPECTED_REPLICAS running replicas"
 running=0
